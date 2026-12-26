@@ -37,6 +37,13 @@ let heartState = null;
 let pendingHeart = null;
 let commentSnapshot = null;
 
+// LX 音源实例缓存（id -> Promise<instance>）与曲目元数据缓存（供播放回退
+// 组装 LX musicInfo，避免回退时再发一次详情请求）。二者均在模块内存储，
+// 不涉及任何宿主调用，可在模块初始化阶段安全创建。
+const lxInstances = new Map();
+const trackMetaCache = new Map();
+const TRACK_META_LIMIT = 2000;
+
 function currentSession() {
   if (!session) session = host.storage.get("session") || { cookies: {}, profile: null };
   return session;
@@ -248,13 +255,39 @@ function toAlbum(album = {}) {
 
 function toTrack(track) {
   const privilege = track.privilege;
-  return {
+  const restricted = privilege ? privilege.st < 0 || privilege.pl <= 0 : track.fee === 1 || track.fee === 4;
+  const record = {
     id: String(track.id), name: track.name || "",
     artists: (track.ar || track.artists || []).map(toArtist),
     album: toAlbum(track.al || track.album), duration: track.dt || track.duration || 0,
     url: `${SITE}/song?id=${track.id}`,
-    unavailable: privilege ? privilege.st < 0 || privilege.pl <= 0 : track.fee === 1 || track.fee === 4,
+    // 配了 LX 回退时受限歌曲仍然可点：网易云拒绝播放后再交给 LX 音源。
+    unavailable: restricted && !lxFallbackActive(),
   };
+  cacheTrackMeta(record);
+  return record;
+}
+
+function rememberTrackMeta(meta) {
+  if (!meta || !/^\d+$/.test(String(meta.id))) return;
+  trackMetaCache.set(String(meta.id), meta);
+  while (trackMetaCache.size > TRACK_META_LIMIT) {
+    trackMetaCache.delete(trackMetaCache.keys().next().value);
+  }
+}
+
+function cacheTrackMeta(track) {
+  const artists = (track.artists || []).map((artist) => artist.name).filter(Boolean);
+  rememberTrackMeta({
+    id: String(track.id),
+    name: track.name || "",
+    singer: artists.join("、"),
+    artist: artists.join("/"),
+    albumName: track.album?.name || "",
+    albumId: Number(track.album?.id) || 0,
+    duration: Number(track.duration) || 0,
+    img: track.album?.imageUrl || "",
+  });
 }
 
 function toPlaylist(playlist) {
@@ -457,26 +490,42 @@ async function discoverySection() {
 
 export async function home() {
   const recommendations = await discoverySection();
-  return {
-    title: "发现音乐", subtitle: "网易云音乐 · 发现喜欢的音乐",
-    sections: [
-      { title: "我的音乐", links: [
-        { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
-        { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
-        { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
-      ] },
-      { title: "为你推荐", links: [
-        { title: "每日推荐", subtitle: "每天更新，为你推荐好音乐", page: "daily", imageUrl: discoveryCover(0) },
-        { title: "私人雷达", subtitle: "发现属于你的音乐", page: "radar", imageUrl: discoveryCover(1) },
-        { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: discoveryCover(2) },
-      ] },
-      { title: "私人漫游", stations: stationList() },
-      recommendations,
-    ],
-  };
+  const sections = [
+    { title: "我的音乐", links: [
+      { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
+      { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
+      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
+    ] },
+    { title: "为你推荐", links: [
+      { title: "每日推荐", subtitle: "每天更新，为你推荐好音乐", page: "daily", imageUrl: discoveryCover(0) },
+      { title: "私人雷达", subtitle: "发现属于你的音乐", page: "radar", imageUrl: discoveryCover(1) },
+      { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: discoveryCover(2) },
+    ] },
+    { title: "私人漫游", stations: stationList() },
+    recommendations,
+  ];
+  // 只有用户配置或导入过 LX 音源时才在首页展示入口，避免干扰普通用户。
+  // 设置里有链接但还没导入时，这里顺手补导入并刷新首页卡片。
+  await lxEnsureSynced();
+  const lxSection = lxHomeSection();
+  if (lxSection) sections.push(lxSection);
+  return { title: "发现音乐", subtitle: "网易云音乐 · 发现喜欢的音乐", sections };
 }
 
 export async function browse({ page }) {
+  if (page === "lx") {
+    await lxEnsureSynced();
+    return lxPage();
+  }
+  if (typeof page === "string") {
+    const detail = /^lx:(attempt|source|error):(\d+)$/.exec(page);
+    if (detail) {
+      const index = Number(detail[2]);
+      if (detail[1] === "attempt") return lxAttemptPage(index);
+      if (detail[1] === "source") return lxSourcePage(index);
+      return lxErrorPage(index);
+    }
+  }
   if (/^cloud:\d+$/.test(page)) {
     await requireAccount();
     const offset = pageOffset(Number(page.slice(6)));
@@ -938,6 +987,28 @@ export async function stream({ id, quality = "high" }) {
 }
 
 async function loadStream(id, quality, generation) {
+  const startedAt = Date.now();
+  try {
+    return await nativeStream(id, quality, generation);
+  } catch (error) {
+    // Only permission/region refusals and NetEase's own playback refusals may
+    // fall back. Network failures, sign-in errors and unsupported formats keep
+    // their own diagnostics. When no LX source is configured the original
+    // error is rethrown unchanged.
+    if (!lxFallbackAllowed(error)) throw error;
+    const fallback = await lxTryFallback(id, quality, error, startedAt);
+    if (!fallback) throw error;
+    return fallback;
+  }
+}
+
+function lxFallbackAllowed(error) {
+  if (!error) return false;
+  if (error.code === "unavailable") return true;
+  return [460, -460].includes(error.neteaseCode);
+}
+
+async function nativeStream(id, quality, generation) {
   const level = { standard: "standard", high: "exhigh", lossless: "lossless" }[quality] || "exhigh";
   let data;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -976,6 +1047,1240 @@ async function loadStream(id, quality, generation) {
     gain: audio.gain || 0, peak: audio.peak || 0,
     headers: { "User-Agent": UA, Referer: `${SITE}/` },
   };
+}
+
+// ---------------------------------------------------------------------------
+// LX 音源（LX Music 自定义音源）导入与播放回退
+//
+// 用户在插件设置中粘贴脚本链接或脚本全文后，插件在本地沙箱里执行脚本、
+// 读取它声明的 sources，并在网易云拿不到可用播放地址时改用该音源获取
+// 播放地址。网易云正常取流路径完全不经过这里。
+// ---------------------------------------------------------------------------
+
+const LX_STATE_KEY = "lxSourceState";
+const LX_SCRIPT_LIMIT = 2 * 1024 * 1024;
+const LX_FETCH_TIMEOUT = 15000;
+const LX_SYNC_BUDGET = 25000;
+const LX_INIT_TIMEOUT = 10000;
+const LX_ATTEMPT_TIMEOUT = 20000;
+const LX_FALLBACK_BUDGET = 25000;
+const LX_STREAM_DEADLINE = 28000;
+const LX_ATTEMPT_HISTORY = 12;
+const LX_QUALITY_ORDER = ["flac24bit", "flac", "320k", "128k"];
+// 自动补同步（首页、LX 页面、首次回退）的等待上限，比宿主 30 秒的调用上限短。
+const LX_ENSURE_BUDGET = 12000;
+// 最近一次自动补同步的链接列表与时间：同一组链接一分钟内只尝试一次，
+// 避免链接一直失败时每次打开页面都要等下载超时。
+let lxEnsureAttempt = { key: "", at: 0 };
+
+// 宿主在部分版本里没有设置读写接口，缺省时一律按空字符串处理。
+function settingValue(key) {
+  try {
+    if (typeof host.setting === "function") {
+      const value = host.setting(key);
+      return value === undefined || value === null ? "" : String(value);
+    }
+  } catch {
+    // 读取设置失败不影响网易云本身的播放与浏览。
+  }
+  return "";
+}
+
+function lxSplitUrls(value) {
+  const seen = new Set();
+  const urls = [];
+  for (const piece of String(value || "").split(/[\s,，;；]+/)) {
+    const url = piece.trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  return urls;
+}
+
+function lxSettings() {
+  const urls = lxSplitUrls(settingValue("lxSourceUrls"));
+  const quality = settingValue("lxQuality");
+  return {
+    urls,
+    hasCode: !!settingValue("lxSourceCode").trim(),
+    enabled: settingValue("lxFallbackMode") !== "off",
+    quality: ["standard", "high", "lossless"].includes(quality) ? quality : "",
+  };
+}
+
+function lxAttemptsOf(state) {
+  if (!Array.isArray(state.attempts)) return [];
+  return state.attempts.filter((entry) => entry && typeof entry === "object" && Number(entry.at) > 0).map((entry) => ({
+    at: Number(entry.at) || 0,
+    trackId: String(entry.trackId || ""),
+    trackName: String(entry.trackName || ""),
+    quality: String(entry.quality || ""),
+    ok: !!entry.ok,
+    usedSource: String(entry.usedSource || ""),
+    usedQuality: String(entry.usedQuality || ""),
+    nativeReason: String(entry.nativeReason || ""),
+    failures: Array.isArray(entry.failures)
+      ? entry.failures.filter((item) => item && typeof item === "object").map((item) => ({
+        name: String(item.name || ""), reason: String(item.reason || ""),
+      }))
+      : [],
+  }));
+}
+
+function lxState() {
+  const stored = host.storage.get(LX_STATE_KEY);
+  const state = stored && typeof stored === "object" ? stored : {};
+  const items = Array.isArray(state.items)
+    ? state.items.filter((item) => item && typeof item === "object" && typeof item.script === "string" &&
+        typeof item.id === "string" && item.id)
+    : [];
+  const errors = Array.isArray(state.errors)
+    ? state.errors.filter((entry) => entry && typeof entry === "object").map((entry) => ({
+      url: String(entry.url || ""), at: Number(entry.at) || 0, message: String(entry.message || ""),
+    }))
+    : [];
+  return { version: 1, items, errors, attempts: lxAttemptsOf(state) };
+}
+
+function lxSaveState(state) {
+  // 回退按导入顺序尝试音源；每次保存都按导入时间排序，链接列表增删后顺序仍然稳定。
+  const items = state.items.slice().sort((left, right) =>
+    (Number(left.importedAt) || 0) - (Number(right.importedAt) || 0));
+  host.storage.set(LX_STATE_KEY, {
+    version: 1,
+    items,
+    errors: state.errors,
+    attempts: (state.attempts || []).slice(0, LX_ATTEMPT_HISTORY),
+  });
+}
+
+// 记录一次回退结果（成功或失败），供「发现音乐 → LX 音源」页面查看。
+// 写存储失败不能影响播放本身。
+function lxRememberAttempt(entry) {
+  try {
+    const state = lxState();
+    state.attempts = [entry, ...state.attempts].slice(0, LX_ATTEMPT_HISTORY);
+    lxSaveState(state);
+  } catch (error) {
+    console.warn(`[lx] 记录回退结果失败：${lxRedact(error?.message || "未知错误")}`);
+  }
+}
+
+// 是否启用了 LX 回退（开着回退且至少配置或导入了一个音源）。受限歌曲在
+// 启用回退时不再标记为不可播放，否则宿主根本不会调用 stream，也就没有回退
+// 的机会。结果缓存两秒，避免列表里每首歌都去读一遍设置和存储。
+let lxActiveCache = { at: 0, value: false };
+function lxFallbackActive() {
+  if (Date.now() - lxActiveCache.at < 2000) return lxActiveCache.value;
+  const settings = lxSettings();
+  const value = settings.enabled &&
+    (settings.urls.length > 0 || settings.hasCode || lxState().items.length > 0);
+  lxActiveCache = { at: Date.now(), value };
+  return value;
+}
+
+// 日志里永远只保留主机名，脚本地址与播放地址都可能带有一次性凭据。
+function lxRedact(text) {
+  return String(text ?? "").replace(/https?:\/\/[^\s"'<>）)，。；]+/g, (matched) => {
+    try {
+      return `${new URL(matched).origin}/…`;
+    } catch {
+      return "[link]";
+    }
+  });
+}
+
+function lxParseScriptInfo(script) {
+  const head = String(script || "").slice(0, 8192);
+  const block = /\/\*[\s\S]*?\*\//.exec(head);
+  const header = block ? block[0] : "";
+  const read = (tag) => {
+    const match = new RegExp(`@${tag}[ \\t]+([^\\r\\n*]*)`).exec(header);
+    return match ? match[1].trim() : "";
+  };
+  return {
+    name: read("name"),
+    description: read("description"),
+    version: read("version"),
+    author: read("author"),
+    homepage: read("homepage"),
+  };
+}
+
+// --- 与宿主无关的字节/编码工具：LX 脚本的 utils.buffer 依赖它们 --------------
+
+function lxUtf8Encode(text) {
+  const bytes = [];
+  const value = String(text ?? "");
+  for (let index = 0; index < value.length; index++) {
+    let code = value.codePointAt(index);
+    if (code > 0xffff) index++;
+    if (code < 0x80) bytes.push(code);
+    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+
+function lxUtf8Decode(bytes) {
+  let out = "";
+  for (let index = 0; index < bytes.length;) {
+    const first = bytes[index];
+    let code, size;
+    if (first < 0x80) { code = first; size = 1; }
+    else if ((first & 0xe0) === 0xc0) { code = first & 0x1f; size = 2; }
+    else if ((first & 0xf0) === 0xe0) { code = first & 0x0f; size = 3; }
+    else if ((first & 0xf8) === 0xf0) { code = first & 0x07; size = 4; }
+    else { out += "\ufffd"; index++; continue; }
+    if (index + size > bytes.length) { out += "\ufffd"; break; }
+    let valid = true;
+    for (let offset = 1; offset < size; offset++) {
+      const next = bytes[index + offset];
+      if ((next & 0xc0) !== 0x80) { valid = false; break; }
+      code = (code << 6) | (next & 0x3f);
+    }
+    if (!valid || code > 0x10ffff) { out += "\ufffd"; index++; continue; }
+    out += String.fromCodePoint(code);
+    index += size;
+  }
+  return out;
+}
+
+const LX_BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function lxBase64Encode(bytes) {
+  let out = "";
+  for (let index = 0; index < bytes.length; index += 3) {
+    const first = bytes[index];
+    const second = index + 1 < bytes.length ? bytes[index + 1] : undefined;
+    const third = index + 2 < bytes.length ? bytes[index + 2] : undefined;
+    out += LX_BASE64[first >> 2];
+    out += LX_BASE64[((first & 0x03) << 4) | ((second || 0) >> 4)];
+    out += second === undefined ? "=" : LX_BASE64[((second & 0x0f) << 2) | ((third || 0) >> 6)];
+    out += third === undefined ? "=" : LX_BASE64[third & 0x3f];
+  }
+  return out;
+}
+
+function lxBase64Decode(text) {
+  const clean = String(text || "").replace(/[^A-Za-z0-9+/]/g, "");
+  const bytes = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const character of clean) {
+    buffer = (buffer << 6) | LX_BASE64.indexOf(character);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+      buffer &= (1 << bits) - 1;
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+
+function lxBytesToHex(bytes) {
+  let out = "";
+  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+  return out;
+}
+
+function lxHexToBytes(text) {
+  const clean = String(text || "").replace(/[^0-9a-fA-F]/g, "");
+  const bytes = new Uint8Array(Math.floor(clean.length / 2));
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = parseInt(clean.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function lxBinaryString(bytes) {
+  let out = "";
+  for (const byte of bytes) out += String.fromCharCode(byte);
+  return out;
+}
+
+function lxNormalizeEncoding(encoding) {
+  const name = String(encoding || "utf8").toLowerCase();
+  if (["utf8", "utf-8"].includes(name)) return "utf8";
+  if (name === "base64") return "base64";
+  if (name === "hex") return "hex";
+  if (["binary", "latin1"].includes(name)) return "binary";
+  throw new Error(`不支持的编码：${encoding}`);
+}
+
+function lxBytesOf(value) {
+  if (value && typeof value === "object") {
+    if (value.bytes instanceof Uint8Array) return value.bytes;
+    if (value instanceof Uint8Array) return value;
+    if (Array.isArray(value)) return Uint8Array.from(value, (byte) => Number(byte) & 0xff);
+    if (typeof value.length === "number") {
+      const bytes = new Uint8Array(Number(value.length) || 0);
+      for (let index = 0; index < bytes.length; index++) bytes[index] = Number(value[index]) & 0xff;
+      return bytes;
+    }
+  }
+  return lxUtf8Encode(typeof value === "string" ? value : String(value ?? ""));
+}
+
+function lxBytesToString(bytes, encoding) {
+  switch (lxNormalizeEncoding(encoding)) {
+    case "utf8": return lxUtf8Decode(bytes);
+    case "base64": return lxBase64Encode(bytes);
+    case "hex": return lxBytesToHex(bytes);
+    default: return lxBinaryString(bytes);
+  }
+}
+
+function lxMakeBuffer(bytes) {
+  return {
+    bytes,
+    length: bytes.length,
+    byteLength: bytes.length,
+    toString(encoding) { return lxBytesToString(bytes, encoding); },
+  };
+}
+
+function lxBufferFrom(value, encoding) {
+  const format = lxNormalizeEncoding(encoding);
+  if (format === "base64") return lxMakeBuffer(lxBase64Decode(typeof value === "string" ? value : lxBinaryString(lxBytesOf(value))));
+  if (format === "hex") return lxMakeBuffer(lxHexToBytes(typeof value === "string" ? value : lxBinaryString(lxBytesOf(value))));
+  if (format === "binary") {
+    const text = typeof value === "string" ? value : lxBinaryString(lxBytesOf(value));
+    return lxMakeBuffer(Uint8Array.from(text, (character) => character.charCodeAt(0) & 0xff));
+  }
+  return lxMakeBuffer(typeof value === "string" ? lxUtf8Encode(value) : lxBytesOf(value));
+}
+
+function lxBufToString(value, format) {
+  return lxBytesToString(lxBytesOf(value), format);
+}
+
+function lxMd5(value) {
+  const text = typeof value === "string" ? value : lxUtf8Decode(lxBytesOf(value));
+  return host.crypto.md5(text);
+}
+
+function lxRandomBytes(size) {
+  const length = Number.isFinite(Number(size)) && Number(size) > 0 ? Math.floor(Number(size)) : 0;
+  const bytes = new Uint8Array(length);
+  for (let index = 0; index < length; index++) bytes[index] = Math.floor(Math.random() * 256);
+  return lxMakeBuffer(bytes);
+}
+
+function lxAesEncrypt(buffer, mode, key, iv) {
+  const normalized = String(mode || "").toLowerCase();
+  if (!/^aes-(128|192|256)-(cb-)?ecb$/.test(normalized)) {
+    throw new Error(`LX 音源调用了不支持的加密模式（${mode || "未知"}），本插件仅支持 AES-ECB`);
+  }
+  if (!host.crypto || typeof host.crypto.aesEcbEncrypt !== "function") {
+    throw new Error("当前宿主不支持 AES 加密，无法执行该 LX 音源");
+  }
+  const raw = host.crypto.aesEcbEncrypt(String(key), lxBytesToString(lxBytesOf(buffer), "utf8"));
+  const bytes = /^[0-9a-fA-F]+$/.test(raw) ? lxHexToBytes(raw) : lxBase64Decode(raw);
+  if (!bytes.length) throw new Error("宿主返回的加密结果为空");
+  return lxMakeBuffer(bytes);
+}
+
+const lxUtils = {
+  buffer: { from: lxBufferFrom },
+  crypto: {
+    md5: lxMd5, randomBytes: lxRandomBytes, aesEncrypt: lxAesEncrypt,
+    rsaEncrypt() { throw new Error("本插件不支持 RSA 加密（LX 音源调用了 crypto.rsaEncrypt）"); },
+  },
+  zlib: {
+    inflate() { throw new Error("本插件不支持 zlib（LX 音源调用了 zlib.inflate）"); },
+    deflate() { throw new Error("本插件不支持 zlib（LX 音源调用了 zlib.deflate）"); },
+  },
+};
+
+// --- lx.request ------------------------------------------------------------
+
+function lxHeadersOf(response) {
+  const result = {};
+  const headers = response && response.headers;
+  if (!headers) return result;
+  try {
+    if (typeof headers.forEach === "function") {
+      headers.forEach((value, key) => { result[String(key).toLowerCase()] = value; });
+    }
+  } catch {
+    // 无法遍历的响应头按空对象处理，脚本仍可通过 statusCode/body 判断结果。
+  }
+  try {
+    if (typeof headers.getSetCookie === "function") {
+      const cookies = headers.getSetCookie();
+      if (Array.isArray(cookies) && cookies.length) result["set-cookie"] = cookies;
+    }
+  } catch {
+    // 同上。
+  }
+  return result;
+}
+
+function lxRequest(rawUrl, options, callback) {
+  const opts = options && typeof options === "object" ? options : {};
+  const done = typeof callback === "function" ? callback : () => {};
+  let settled = false;
+  let timer;
+  const controller = new AbortController();
+  const finish = (error, response) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    try {
+      done(error, response);
+    } catch (thrown) {
+      console.warn(`[lx] 音源回调执行出错：${lxRedact(thrown?.message || "未知错误")}`);
+    }
+  };
+  const cancel = () => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    controller.abort();
+  };
+  const requested = Number(opts.timeout);
+  const timeout = Math.min(Number.isFinite(requested) && requested > 0 ? requested : 60000, 60000);
+  timer = setTimeout(() => {
+    controller.abort();
+    finish(new Error("LX 音源请求超时"));
+  }, timeout);
+  let target;
+  try {
+    target = new URL(String(rawUrl));
+  } catch {
+    finish(new Error("LX 音源请求的地址无效"));
+    return cancel;
+  }
+  if (!/^https?:$/.test(target.protocol)) {
+    finish(new Error("LX 音源只能请求 http 或 https 地址"));
+    return cancel;
+  }
+  const init = {
+    method: String(opts.method || "GET").toUpperCase(),
+    headers: { ...(opts.headers && typeof opts.headers === "object" ? opts.headers : {}) },
+    signal: controller.signal,
+    redirect: "follow",
+  };
+  const headerKey = (name) => Object.keys(init.headers).find((key) => key.toLowerCase() === name.toLowerCase());
+  if (opts.form !== undefined && opts.form !== null && typeof opts.form === "object") {
+    const form = new URLSearchParams();
+    for (const [key, value] of Object.entries(opts.form)) {
+      if (value !== undefined && value !== null) form.set(key, String(value));
+    }
+    init.body = form.toString();
+    if (!headerKey("content-type")) init.headers["Content-Type"] = "application/x-www-form-urlencoded";
+    if (!opts.method) init.method = "POST";
+  } else if (opts.formData !== undefined && opts.formData !== null && typeof opts.formData === "object") {
+    if (typeof FormData !== "function") {
+      finish(new Error("当前环境不支持 formData 请求"));
+      return cancel;
+    }
+    const form = new FormData();
+    for (const [key, value] of Object.entries(opts.formData)) {
+      if (value === undefined || value === null) continue;
+      form.append(key, typeof value === "object" ? JSON.stringify(value) : String(value));
+    }
+    init.body = form;
+  } else if (opts.body !== undefined && opts.body !== null) {
+    init.body = typeof opts.body === "string" ? opts.body : lxBytesToString(lxBytesOf(opts.body), "utf8");
+    if (/^\s*[[{]/.test(init.body) && !headerKey("content-type")) init.headers["Content-Type"] = "application/json";
+  }
+  fetch(target.toString(), init).then(async (response) => {
+    let text = "";
+    try {
+      if (typeof response.text === "function") text = await response.text();
+      else text = JSON.stringify(await response.json());
+    } catch {
+      text = "";
+    }
+    if (settled) return;
+    let body = text;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
+    finish(null, {
+      statusCode: Number(response.status) || 0,
+      statusMessage: String(response.statusText || ""),
+      headers: lxHeadersOf(response),
+      bytes: lxUtf8Encode(text).length,
+      raw: { toString: () => text },
+      body,
+    });
+  }).catch((error) => {
+    finish(new Error(lxRedact(`LX 音源网络请求失败：${error?.message || "未知错误"}`)));
+  });
+  return cancel;
+}
+
+// --- 沙箱 ----------------------------------------------------------------
+
+function lxScriptConsole() {
+  const write = (warn) => (...args) => {
+    // 只打印字符串与简单值，避免把脚本手里的完整响应或凭据打进日志。
+    const text = args.map((arg) => {
+      if (typeof arg === "string") return arg;
+      if (arg === null || arg === undefined) return String(arg);
+      if (typeof arg === "object") return "[object]";
+      return String(arg);
+    }).join(" ");
+    const line = `[lx] ${lxRedact(text)}`;
+    if (warn) console.warn(line);
+    else console.log(line);
+  };
+  const log = write(false);
+  const warn = write(true);
+  const group = (...args) => { if (args.length) log(...args); };
+  return {
+    log, info: log, debug: log, warn, error: warn,
+    // 有些脚本会调用浏览器控制台的其它方法（如 console.group 包一段日志），
+    // 这里给出同名方法，避免脚本因为方法不存在而直接报错。
+    group, groupCollapsed: group, groupEnd: () => {},
+    table: log, dir: log, trace: warn,
+    assert: (condition, ...args) => { if (!condition) warn("Assertion failed", ...args); },
+    count: () => {}, countReset: () => {}, time: () => {}, timeLog: () => {}, timeEnd: () => {},
+  };
+}
+
+function lxHostGlobals() {
+  const read = (name) => (typeof globalThis[name] === "function" ? globalThis[name] : undefined);
+  return {
+    fetch: read("fetch"),
+    setTimeout: read("setTimeout") || setTimeout,
+    clearTimeout: read("clearTimeout") || clearTimeout,
+    setInterval: read("setInterval") || setInterval,
+    clearInterval: read("clearInterval") || clearInterval,
+    URL: read("URL") || URL,
+    URLSearchParams: read("URLSearchParams") || URLSearchParams,
+    TextEncoder: read("TextEncoder"),
+    TextDecoder: read("TextDecoder"),
+    atob: read("atob") || ((text) => lxBinaryString(lxBase64Decode(text))),
+    btoa: read("btoa") || ((text) => lxBase64Encode(lxBytesOf(String(text)))),
+  };
+}
+
+function lxWaitInited(ready, ms) {
+  let timer;
+  return Promise.race([
+    ready,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`LX 音源脚本在 ${Math.round(ms / 1000)} 秒内没有发送 inited 事件，可能不是 LX Music 自定义音源`));
+      }, ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function lxNormalizeSources(rawSources) {
+  const sources = {};
+  if (!rawSources || typeof rawSources !== "object") return sources;
+  for (const [key, value] of Object.entries(rawSources)) {
+    if (!value || typeof value !== "object") continue;
+    const id = String(key).toLowerCase();
+    const actions = Array.isArray(value.actions) ? value.actions.map(String) : [];
+    const qualitys = Array.isArray(value.qualitys) ? value.qualitys.map(String)
+      : Array.isArray(value.qualities) ? value.qualities.map(String) : [];
+    sources[id] = {
+      name: String(value.name || id),
+      type: String(value.type || "music"),
+      actions,
+      qualitys,
+    };
+  }
+  return sources;
+}
+
+// 在独立沙箱里执行脚本并等待它发送 inited 事件。脚本拿不到真实的全局对象，
+// 也无法通过 require 引入宿主模块。
+const LX_SCRIPT_PARAMS = ["globalThis", "window", "self", "global", "lx", "module", "exports", "require",
+  "console", "fetch", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "URL", "URLSearchParams",
+  "TextEncoder", "TextDecoder", "atob", "btoa"];
+
+async function lxBuildInstance(rawScript) {
+  const script = String(rawScript ?? "");
+  if (!script.trim()) throw new Error("LX 音源脚本内容为空");
+  const info = lxParseScriptInfo(script);
+  const handlers = { request: null };
+  let inited = null;
+  let markInited;
+  const ready = new Promise((resolve) => { markInited = resolve; });
+  const lx = {
+    version: "2.0.0",
+    env: "desktop",
+    currentScriptInfo: { ...info, rawScript: script },
+    EVENT_NAMES: { request: "request", inited: "inited", updateAlert: "updateAlert" },
+    on(eventName, handler) {
+      if (eventName === "request" && typeof handler === "function") handlers.request = handler;
+      return Promise.resolve();
+    },
+    send(eventName, data) {
+      if (eventName === "inited" && !inited) {
+        inited = data && typeof data === "object" ? data : {};
+        markInited(inited);
+      }
+      return Promise.resolve();
+    },
+    request: lxRequest,
+    utils: lxUtils,
+  };
+  const globals = lxHostGlobals();
+  const scriptConsole = lxScriptConsole();
+  const scriptFetch = globals.fetch || ((...args) => fetch(...args));
+  const sandbox = { lx, console: scriptConsole, fetch: scriptFetch };
+  Object.assign(sandbox, { globalThis: sandbox, window: sandbox, self: sandbox, global: sandbox });
+  const moduleObject = { exports: {} };
+  const requireFn = (name) => {
+    if (name === "lx") return lx;
+    throw new Error(`LX 音源脚本不支持 require("${String(name)}")`);
+  };
+  const values = {
+    globalThis: sandbox, window: sandbox, self: sandbox, global: sandbox, lx,
+    module: moduleObject, exports: moduleObject.exports, require: requireFn, console: scriptConsole,
+    fetch: scriptFetch, setTimeout: globals.setTimeout, clearTimeout: globals.clearTimeout,
+    setInterval: globals.setInterval, clearInterval: globals.clearInterval,
+    URL: globals.URL, URLSearchParams: globals.URLSearchParams,
+    TextEncoder: globals.TextEncoder, TextDecoder: globals.TextDecoder,
+    atob: globals.atob, btoa: globals.btoa,
+  };
+  // LX 音源脚本习惯用 `const { ... } = globalThis.lx`，但也有脚本直接
+  // `const lx = globalThis.lx`：后者会与注入的 lx 形参重名而报语法错误。
+  // 第一次按完整形参编译，失败后再去掉 lx 形参重试（脚本自己声明的 lx 仍然可用）。
+  let factory, args, syntaxError;
+  for (const skipLx of [false, true]) {
+    const params = LX_SCRIPT_PARAMS.filter((name) => !skipLx || name !== "lx");
+    try {
+      factory = new Function(...params, script);
+      args = params.map((name) => values[name]);
+      break;
+    } catch (error) {
+      syntaxError = error;
+    }
+  }
+  if (!factory) throw new Error(`LX 音源脚本语法错误：${syntaxError?.message || "未知错误"}`);
+  try {
+    factory.apply(sandbox, args);
+  } catch (error) {
+    throw new Error(`LX 音源脚本执行失败：${lxRedact(error?.message || "未知错误")}`);
+  }
+  await lxWaitInited(ready, LX_INIT_TIMEOUT);
+  const sources = lxNormalizeSources(inited.sources);
+  const keys = Object.keys(sources);
+  if (!keys.length) throw new Error("LX 音源脚本没有声明任何音源（inited 事件的 sources 为空）");
+  if (!keys.some((key) => sources[key].actions.includes("musicUrl"))) {
+    throw new Error("LX 音源脚本没有声明音乐播放能力（缺少 musicUrl 动作）");
+  }
+  return {
+    info,
+    sources,
+    async callMusicUrl(musicInfo, lyricQuality, source = "wy") {
+      if (!handlers.request) throw new Error("LX 音源脚本没有注册 request 处理器");
+      const result = await handlers.request({
+        source: source || "wy",
+        action: "musicUrl",
+        info: { type: lyricQuality ?? null, musicInfo },
+      });
+      return lxUnwrapUrl(result);
+    },
+  };
+}
+
+function lxUnwrapUrl(value) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object" && typeof value.url === "string") return value.url.trim();
+  return "";
+}
+
+function lxInstanceFor(record) {
+  const cached = lxInstances.get(record.id);
+  if (cached) return cached;
+  const pending = lxBuildInstance(record.script).catch((error) => {
+    lxInstances.delete(record.id);
+    throw error;
+  });
+  lxInstances.set(record.id, pending);
+  return pending;
+}
+
+// --- 导入 ----------------------------------------------------------------
+
+function lxNameFromUrl(url) {
+  try {
+    const parsed = new URL(url);
+    const last = parsed.pathname.split("/").filter(Boolean).pop() || parsed.hostname;
+    return last.replace(/\.js$/i, "") || parsed.hostname;
+  } catch {
+    return "未命名音源";
+  }
+}
+
+async function lxDownloadScript(url, deadline) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("不是有效的脚本链接");
+  }
+  if (!/^https?:$/.test(parsed.protocol)) throw new Error("只支持 http 或 https 链接");
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error("导入等待超时");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(LX_FETCH_TIMEOUT, remaining));
+  let response, text;
+  try {
+    response = await fetch(parsed.toString(), {
+      signal: controller.signal, redirect: "follow", headers: { "User-Agent": UA, Accept: "*/*" },
+    });
+    if (!response || !response.ok) throw new Error(`下载失败（HTTP ${response?.status ?? "未知"}）`);
+    const declared = Number(response.headers?.get?.("content-length"));
+    if (Number.isFinite(declared) && declared > LX_SCRIPT_LIMIT) throw new Error("脚本文件过大（超过 2MB）");
+    text = typeof response.text === "function" ? await response.text() : JSON.stringify(await response.json());
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("下载脚本超时");
+    // 不把脚本地址写进日志或错误信息，链接里可能带有一次性凭据。
+    throw new Error(lxRedact(error?.message || "下载失败"));
+  } finally {
+    clearTimeout(timer);
+  }
+  const script = String(text ?? "");
+  if (script.length > LX_SCRIPT_LIMIT) throw new Error("脚本文件过大（超过 2MB）");
+  const type = String(response.headers?.get?.("content-type") || "").toLowerCase();
+  if (type.includes("text/html") || /^\s*<(!doctype|html)/i.test(script)) {
+    throw new Error("链接返回的是网页而不是音源脚本");
+  }
+  if (!script.trim()) throw new Error("下载到的脚本为空");
+  return script;
+}
+
+async function lxCreateRecord({ id, origin, url, script }) {
+  const instance = await lxBuildInstance(script);
+  console.log(`[lx] 已导入音源 ${instance.info.name || lxNameFromUrl(url || "")}` +
+    `${lxVersionText(instance.info.version)}（支持：${Object.keys(instance.sources).join("、")}）`);
+  // 导入时已经跑过一次脚本，直接复用这个实例，播放回退时不再重复执行。
+  lxInstances.set(id, Promise.resolve(instance));
+  return {
+    id,
+    origin,
+    url: url || "",
+    name: instance.info.name || (url ? lxNameFromUrl(url) : "内联音源"),
+    description: instance.info.description || "",
+    version: instance.info.version || "",
+    author: instance.info.author || "",
+    homepage: instance.info.homepage || "",
+    script,
+    sources: instance.sources,
+    importedAt: Date.now(),
+  };
+}
+
+// 按链接列表同步 URL 音源记录：已在库中的链接直接复用，新链接下载并导入，
+// 不再列出的链接记录被移除。失败的链接记入 state.errors 并汇总抛出。
+async function lxSyncUrls(value, budget = LX_SYNC_BUDGET) {
+  const urls = lxSplitUrls(value);
+  const state = lxState();
+  const existing = new Map(state.items.filter((item) => item.origin === "url").map((item) => [item.url, item]));
+  const items = state.items.filter((item) => item.origin !== "url");
+  const errors = state.errors.filter((entry) => entry.url === "inline");
+  const deadline = Date.now() + budget;
+  for (const url of urls) {
+    const previous = existing.get(url);
+    if (previous) {
+      items.push(previous);
+      continue;
+    }
+    const id = `url:${url}`;
+    try {
+      const script = await lxDownloadScript(url, deadline);
+      lxInstances.delete(id);
+      items.push(await lxCreateRecord({ id, origin: "url", url, script }));
+    } catch (error) {
+      errors.push({ url, at: Date.now(), message: String(error?.message || "导入失败") });
+      console.warn(`[lx] 音源脚本导入失败：${lxRedact(error?.message || "未知错误")}`);
+    }
+  }
+  state.items = items;
+  state.errors = errors;
+  lxSaveState(state);
+  if (errors.some((entry) => entry.url !== "inline")) {
+    const failed = errors.filter((entry) => entry.url !== "inline");
+    throw new Error(`LX 音源导入失败（${failed.length} 个）：` +
+      failed.map((entry) => `${entry.url}（${entry.message}）`).join("；"));
+  }
+}
+
+async function lxImportInline(value) {
+  const script = String(value ?? "");
+  if (script.length > LX_SCRIPT_LIMIT) throw new Error("脚本文件过大（超过 2MB）");
+  const state = lxState();
+  const items = state.items.filter((item) => item.origin !== "inline");
+  const errors = state.errors.filter((entry) => entry.url !== "inline");
+  if (!script.trim()) {
+    lxInstances.delete("inline");
+    state.items = items;
+    state.errors = errors;
+    lxSaveState(state);
+    return;
+  }
+  try {
+    lxInstances.delete("inline");
+    items.push(await lxCreateRecord({ id: "inline", origin: "inline", url: "", script }));
+  } catch (error) {
+    errors.push({ url: "inline", at: Date.now(), message: String(error?.message || "导入失败") });
+    state.items = items;
+    state.errors = errors;
+    lxSaveState(state);
+    throw new Error(`LX 音源脚本导入失败：${error?.message || "未知错误"}`);
+  }
+  state.items = items;
+  state.errors = errors;
+  lxSaveState(state);
+}
+
+// 设置里配置了链接但对应的音源还没导入时（宿主保存设置时不一定调用插件的
+// setSetting，例如应用刚启动、插件还没跑起来），在这里补做一次导入。
+// 首页、LX 页面和首次回退都会调用，同一组链接一分钟内只尝试一次。
+async function lxEnsureSynced() {
+  const urls = lxSplitUrls(settingValue("lxSourceUrls"));
+  if (!urls.length) return;
+  const have = new Set(lxState().items.filter((item) => item.origin === "url").map((item) => item.url));
+  if (urls.every((url) => have.has(url))) return;
+  const key = urls.join("\n");
+  if (lxEnsureAttempt.key === key && Date.now() - lxEnsureAttempt.at < 60000) return;
+  lxEnsureAttempt = { key, at: Date.now() };
+  try {
+    await lxSyncUrls(key, LX_ENSURE_BUDGET);
+  } catch (error) {
+    console.warn(`[lx] 自动同步音源失败：${lxRedact(error?.message || "未知错误")}`);
+  }
+  lxActiveCache = { at: 0, value: false };
+}
+
+export async function setSetting({ key, value } = {}) {
+  // 设置一改，受限歌曲是否可点的判断也要跟着变。
+  lxActiveCache = { at: 0, value: false };
+  if (key === "lxSourceUrls") {
+    // 下一次保存或改链接后允许立刻重新同步。
+    lxEnsureAttempt = { key: "", at: 0 };
+    return lxSyncUrls(value);
+  }
+  if (key === "lxSourceCode") return lxImportInline(value);
+  // lxFallbackMode 与 lxQuality 只影响回退时的选择，保存后立即生效，无需额外处理。
+  return undefined;
+}
+
+// --- 回退 ----------------------------------------------------------------
+
+function lxUsableSource(record) {
+  const sources = record.sources && typeof record.sources === "object" ? record.sources : {};
+  const usable = (entry) => !!entry && Array.isArray(entry.actions) && entry.actions.includes("musicUrl") &&
+    (!entry.type || entry.type === "music");
+  if (usable(sources.wy)) return "wy";
+  if (usable(sources.local)) return "local";
+  return "";
+}
+
+function lxQualityChain(recordSource, source, requested) {
+  const declared = (recordSource?.qualitys || []).map(String).filter(Boolean);
+  // local 音源和没有声明音质的脚本由脚本自己决定返回什么，不指定 info.type。
+  if (source === "local" || !declared.length) return [null];
+  const preferred = {
+    standard: ["128k"],
+    high: ["320k", "128k"],
+    lossless: ["flac", "flac24bit", "320k", "128k"],
+  }[requested] || ["320k", "128k"];
+  const chain = preferred.filter((quality) => declared.includes(quality));
+  if (chain.length) return chain;
+  const ordered = LX_QUALITY_ORDER.filter((quality) => declared.includes(quality));
+  return ordered.length ? [ordered[0]] : [null];
+}
+
+function lxValidateUrl(value) {
+  const text = String(value || "").trim();
+  if (!text) throw new Error("没有返回播放地址");
+  if (text.length > 2048) throw new Error("返回的播放地址过长");
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new Error("返回的播放地址无效");
+  }
+  if (!/^https?:$/.test(parsed.protocol)) throw new Error("返回了不支持的播放协议");
+  return parsed.toString();
+}
+
+function lxAudioType(url) {
+  try {
+    const match = /\.(flac|m4a|mp4|aac|ogg|mp3)$/i.exec(new URL(url).pathname);
+    return match ? match[1].toLowerCase() : "mp3";
+  } catch {
+    return "mp3";
+  }
+}
+
+function lxQualityLabel(lxQuality, requested) {
+  const map = {
+    "128k": "standard", standard: "standard",
+    "320k": "high", high: "high",
+    flac: "lossless", flac24bit: "lossless", lossless: "lossless",
+  };
+  return map[String(lxQuality || "").toLowerCase()] || requested || "high";
+}
+
+function lxWithTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("音源响应超时")), Math.max(1, ms));
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function lxPlainImage(value) {
+  const url = secureURL(value);
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    // 去掉主程序的 {size} 缩略图参数，第三方接口不认识这个模板。
+    if (parsed.searchParams.get("param") === "{size}y{size}") {
+      parsed.searchParams.delete("param");
+      return parsed.toString();
+    }
+  } catch {
+    // 保持原样即可。
+  }
+  return url;
+}
+
+function lxInterval(duration) {
+  const total = Math.max(0, Math.round(Number(duration) / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function lxMetaFromSong(song) {
+  if (!song || !song.id) return null;
+  const artists = song.ar || song.artists || [];
+  const album = song.al || song.album || {};
+  // songDetails 为找不到的歌曲填占位记录，不能当作真实元数据。
+  if (!artists.length && !album.name) return null;
+  const names = artists.map((artist) => artist?.name).filter(Boolean);
+  return {
+    id: String(song.id),
+    name: song.name || "",
+    singer: names.join("、"),
+    artist: names.join("/"),
+    albumName: album.name || "",
+    albumId: Number(album.id) || 0,
+    duration: Number(song.dt || song.duration) || 0,
+    img: secureURL(album.picUrl || ""),
+  };
+}
+
+async function lxTrackMeta(id) {
+  const cached = trackMetaCache.get(id);
+  if (cached) return cached;
+  try {
+    const [song] = await songDetails([id]);
+    const meta = lxMetaFromSong(song);
+    if (meta) rememberTrackMeta(meta);
+    return meta;
+  } catch (error) {
+    console.warn(`[lx] 读取歌曲信息失败：${id}：${lxRedact(error?.message || "未知错误")}`);
+    return null;
+  }
+}
+
+function lxBuildMusicInfo(id, meta) {
+  const numeric = Number(id);
+  const base = {
+    source: "wy",
+    songmid: numeric, id: numeric, musicId: numeric,
+    name: "", singer: "", artist: "",
+    albumName: "", albumId: 0,
+    interval: "00:00", duration: 0, img: "",
+    lrc: null, types: [], _types: {}, typeUrl: {},
+  };
+  if (!meta) return base;
+  const duration = Number(meta.duration) || 0;
+  return {
+    ...base,
+    name: meta.name || "",
+    singer: meta.singer || "",
+    artist: meta.artist || meta.singer || "",
+    albumName: meta.albumName || "",
+    albumId: Number(meta.albumId) || 0,
+    interval: lxInterval(duration),
+    duration,
+    img: lxPlainImage(meta.img),
+  };
+}
+
+async function lxRecordAttempt(record, source, chain, musicInfo, deadline) {
+  const instance = await lxInstanceFor(record);
+  const failures = [];
+  for (const lxQuality of chain) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 500) {
+      failures.push("超过回退等待时限");
+      break;
+    }
+    try {
+      const value = await lxWithTimeout(instance.callMusicUrl(musicInfo, lxQuality, source),
+        Math.min(LX_ATTEMPT_TIMEOUT, remaining));
+      return { url: lxValidateUrl(value), lxQuality };
+    } catch (error) {
+      failures.push(`${lxQuality || "默认音质"} ${lxRedact(error?.message || "未知错误")}`);
+    }
+  }
+  throw new Error(failures.join("；") || "没有可用音质");
+}
+
+// 网易云取流失败后改用 LX 音源。返回 null 表示本次没有任何可用音源，
+// 调用方应原样抛出网易云的错误，而不是把配置问题伪装成播放失败。
+async function lxTryFallback(id, quality, nativeError, startedAt) {
+  const settings = lxSettings();
+  if (!settings.enabled) return null;
+  // 设置里有链接但还没导入过（宿主未触发 setSetting）时补一次同步。
+  await lxEnsureSynced();
+  const records = lxState().items;
+  if (!records.length) return null;
+  const deadline = Math.min(Date.now() + LX_FALLBACK_BUDGET, startedAt + LX_STREAM_DEADLINE);
+  const meta = await lxTrackMeta(id);
+  const musicInfo = lxBuildMusicInfo(id, meta);
+  console.log(`[lx] 回退开始：${id}${meta?.name ? `「${meta.name}」` : ""}（网易云：${nativeError.message}）`);
+  const requested = settings.quality || (["standard", "high", "lossless"].includes(quality) ? quality : "high");
+  const failures = [];
+  const attempt = {
+    at: Date.now(), trackId: id, trackName: meta?.name || "", quality: requested,
+    ok: false, usedSource: "", usedQuality: "", nativeReason: nativeError.message, failures,
+  };
+  for (const record of records) {
+    const label = record.name || record.id;
+    const source = lxUsableSource(record);
+    if (!source) {
+      const reason = "没有支持网易云音乐（wy/local）的 musicUrl 动作";
+      failures.push({ name: label, reason });
+      console.warn(`[lx] 跳过音源「${label}」：${reason}`);
+      continue;
+    }
+    try {
+      const chain = lxQualityChain(record.sources[source], source, requested);
+      const picked = await lxRecordAttempt(record, source, chain, musicInfo, deadline);
+      const type = lxAudioType(picked.url);
+      attempt.ok = true;
+      attempt.usedSource = label;
+      attempt.usedQuality = picked.lxQuality || "";
+      lxRememberAttempt(attempt);
+      console.log(`[lx] 回退成功：${id} 使用音源「${label}」（${source} / ${picked.lxQuality || "自动"}）`);
+      return {
+        url: picked.url, type, size: 0, bitRate: 0,
+        quality: lxQualityLabel(picked.lxQuality, requested),
+        gain: 0, peak: 0, headers: {},
+      };
+    } catch (error) {
+      const reason = lxRedact(error?.message || "未知错误");
+      failures.push({ name: label, reason });
+      console.warn(`[lx] 回退失败：${id} 音源「${label}」：${reason}`);
+    }
+  }
+  lxRememberAttempt(attempt);
+  const summary = failures.map((item) => `${item.name}：${item.reason}`).join("；");
+  throw new Error(`LX 回退失败：${summary}。网易云：${nativeError.message}。` +
+    "播放队列和进度未改变，可重试或更换音源；详情见「发现音乐 → LX 音源」。");
+}
+
+// --- 页面 ----------------------------------------------------------------
+
+// 脚本的 @version 有的带 v 前缀（如 v5），统一成「 v5」的样子。
+function lxVersionText(version) {
+  const text = String(version || "").trim();
+  if (!text) return "";
+  return /^v/i.test(text) ? ` ${text}` : ` v${text}`;
+}
+
+function lxTimeText(at) {
+  const date = new Date(Number(at) || 0);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function lxAttemptTitle(entry) {
+  const track = entry.trackName || entry.trackId || "未知歌曲";
+  if (entry.ok) {
+    return `成功 · ${track}（${entry.usedSource}${entry.usedQuality ? ` · ${entry.usedQuality}` : ""}）`;
+  }
+  return `失败 · ${track}`;
+}
+
+function lxAttemptSubtitle(entry) {
+  if (entry.ok) return `${lxTimeText(entry.at)} · 由 ${entry.usedSource} 提供播放地址`;
+  // 卡片上只放第一条原因的头一段，完整内容在详情页里。
+  const first = entry.failures[0];
+  if (!first) return `${lxTimeText(entry.at)} · 没有可用音源`;
+  const segments = String(first.reason).split("；").filter(Boolean);
+  const more = entry.failures.length > 1 || segments.length > 1 ? "…" : "";
+  return `${lxTimeText(entry.at)} · ${first.name}：${segments[0] || first.reason}${more}`;
+}
+
+function lxHomeSection() {
+  const settings = lxSettings();
+  const state = lxState();
+  if (!settings.urls.length && !settings.hasCode && !state.items.length && !state.errors.length && !state.attempts.length) return null;
+  const names = state.items.map((item) => item.name || item.id).join(" / ");
+  const links = [{
+    title: state.items.length ? `已导入 ${state.items.length} 个音源` : "尚未导入音源",
+    subtitle: state.items.length ? names : (state.errors.length ? `${state.errors.length} 个音源导入失败` : "在插件设置中导入 LX 音源脚本"),
+    page: "lx",
+  }];
+  // 首页直接显示最近一次回退的结果，成功或失败都不用进二级页就能看到。
+  const last = state.attempts[0];
+  if (last) {
+    links.push({
+      title: last.ok ? `上次回退成功：${last.trackName || last.trackId}` : `上次回退失败：${last.trackName || last.trackId}`,
+      subtitle: lxAttemptSubtitle(last),
+      page: "lx:attempt:0",
+    });
+  }
+  return { title: "LX 音源", links };
+}
+
+function lxDescribeSource(record) {
+  const parts = [];
+  if (record.author) parts.push(record.author);
+  const sources = Object.entries(record.sources || {}).map(([key, value]) => {
+    const actions = Array.isArray(value.actions) ? value.actions : [];
+    const name = value.name || key;
+    return actions.includes("musicUrl") ? name : `${name}（不支持播放）`;
+  });
+  if (sources.length) parts.push(`支持：${sources.join("、")}`);
+  parts.push(record.origin === "url" ? "来源：在线链接" : "来源：脚本全文");
+  return parts.join(" · ");
+}
+
+function lxPage() {
+  const state = lxState();
+  const sections = [];
+  if (!state.items.length && !state.errors.length) {
+    sections.push({ title: "尚未导入音源" });
+  }
+  // 宿主只渲染 section 的标题和卡片，所以所有文字都放进链接卡片的
+  // 标题/副标题，完整信息在各自的详情页里用 description 展示。
+  if (state.items.length) {
+    sections.push({
+      title: `已导入音源（${state.items.length} 个）`,
+      links: state.items.map((record, index) => ({
+        title: `${record.name || record.id}${record.version ? ` · ${lxVersionText(record.version).trim()}` : ""}`,
+        subtitle: lxDescribeSource(record),
+        page: `lx:source:${index}`,
+      })),
+    });
+  }
+  if (state.errors.length) {
+    sections.push({
+      title: `导入失败（${state.errors.length} 个）`,
+      links: state.errors.map((entry, index) => ({
+        title: entry.url === "inline" ? "脚本全文" : entry.url,
+        subtitle: `${lxTimeText(entry.at)} · ${entry.message}`,
+        page: `lx:error:${index}`,
+      })),
+    });
+  }
+  if (state.attempts.length) {
+    sections.push({
+      title: `最近回退（${state.attempts.length} 条）`,
+      links: state.attempts.map((entry, index) => ({
+        title: lxAttemptTitle(entry),
+        subtitle: lxAttemptSubtitle(entry),
+        page: `lx:attempt:${index}`,
+      })),
+    });
+  }
+  const description = [
+    "部分歌曲在网易云拿不到可用播放地址时，自动回退到已导入的 LX 音源。",
+    "每次回退的结果记在「最近回退」，点开任意一条可看网易云和各个音源各自的失败原因。",
+    "导入或更换音源：设置 → 插件 → 网易云音乐 → LX 音源脚本链接。",
+  ];
+  return {
+    title: "LX 音源",
+    subtitle: "自动回退与回退记录",
+    description: description.join("\n"),
+    sections,
+  };
+}
+
+// 详情页只放文字：宿主对没有 section 的页面照样显示标题、副标题和 description。
+function lxTextPage(title, subtitle, lines) {
+  const description = lines.filter(Boolean).join("\n");
+  return description
+    ? { title, subtitle, description, sections: [] }
+    : { title, subtitle, sections: [] };
+}
+
+function lxSourcePage(index) {
+  const state = lxState();
+  const record = state.items[index];
+  if (!record) return lxTextPage("音源详情", "这条记录已不存在", []);
+  const lines = [
+    `名称：${record.name || record.id}`,
+    record.version ? `版本：${record.version}` : "",
+    record.author ? `作者：${record.author}` : "",
+    record.homepage ? `主页：${record.homepage}` : "",
+    record.description ? `说明：${record.description}` : "",
+    `来源：${record.origin === "url" ? (record.url || "在线链接") : "脚本全文"}`,
+  ];
+  for (const [key, value] of Object.entries(record.sources || {})) {
+    const actions = Array.isArray(value.actions) ? value.actions : [];
+    const qualitys = Array.isArray(value.qualitys) ? value.qualitys : [];
+    lines.push(`${key}（${value.name || key}）：动作 ${actions.join("、") || "无"}；音质 ${qualitys.join("、") || "未声明"}`);
+  }
+  return lxTextPage(
+    `${record.name || record.id}${record.version ? ` · ${lxVersionText(record.version).trim()}` : ""}`,
+    "LX 音源详情",
+    lines,
+  );
+}
+
+function lxErrorPage(index) {
+  const state = lxState();
+  const entry = state.errors[index];
+  if (!entry) return lxTextPage("导入失败", "这条记录已不存在", []);
+  return lxTextPage("导入失败", lxTimeText(entry.at), [
+    `地址：${entry.url === "inline" ? "脚本全文" : entry.url}`,
+    `原因：${entry.message}`,
+  ]);
+}
+
+function lxAttemptPage(index) {
+  const state = lxState();
+  const entry = state.attempts[index];
+  if (!entry) return lxTextPage("回退详情", "这条记录已不存在", []);
+  const lines = [
+    `歌曲：${entry.trackName || "未知"}（ID ${entry.trackId}）`,
+    `时间：${lxTimeText(entry.at)} · 请求音质：${entry.quality}`,
+    entry.ok
+      ? `结果：成功，由 ${entry.usedSource} 提供${entry.usedQuality ? `（${entry.usedQuality}）` : ""}`
+      : "结果：失败，没有音源能提供播放地址",
+    `网易云：${entry.nativeReason}`,
+  ];
+  for (const failure of entry.failures) {
+    // 失败原因常是多段用「；」连起来的，拆成一行一段，免得被截断。
+    const parts = String(failure.reason).split("；").map((part) => part.trim()).filter(Boolean);
+    if (!parts.length) {
+      lines.push(`${failure.name}：未知错误`);
+      continue;
+    }
+    lines.push(`${failure.name}：${parts[0]}`);
+    for (const part of parts.slice(1)) lines.push(`　${part}`);
+  }
+  return lxTextPage("回退详情", `${entry.trackName || entry.trackId} · ${lxTimeText(entry.at)}`, lines);
 }
 
 // The host asks stationNext again as the queue runs out. These modes are

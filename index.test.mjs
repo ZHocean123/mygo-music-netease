@@ -1,14 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 let sequence = 0;
 const response = (body, cookies = []) => ({
   ok: true, status: 200, json: async () => body, headers: { getSetCookie: () => cookies },
 });
 
-async function setup(handler, savedSession) {
+// `settings` backs host.setting(key); it is optional so every pre-existing
+// call site keeps the previous behavior of having no plugin settings.
+async function setup(handler, savedSession, settings) {
   const storage = new Map(savedSession ? [["session", structuredClone(savedSession)]] : []);
+  const settingStore = new Map(Object.entries(settings || {}));
   const prompts = [];
   const storageReads = [];
   globalThis.host = {
@@ -20,11 +24,12 @@ async function setup(handler, savedSession) {
         return Buffer.concat([c.update(text, "utf8"), c.final()]).toString("hex");
       },
     },
+    setting: (key) => settingStore.get(key),
     signInPrompt: (prompt) => prompts.push(prompt),
   };
   globalThis.fetch = handler;
   const plugin = await import(`./index.js?test=${++sequence}`);
-  return { plugin, storage, prompts, storageReads };
+  return { plugin, storage, prompts, storageReads, settings: settingStore };
 }
 
 function decode(body) {
@@ -884,4 +889,624 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
       assert.equal(ordinary, 0);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// LX 音源（LX Music 自定义音源）导入与播放回退
+// ---------------------------------------------------------------------------
+
+const LX_HEADER = `/**
+ * @name 测试音源
+ * @description 仅用于自动化测试的 LX 音源
+ * @version 1.2.3
+ * @author Fixture
+ * @homepage https://example.invalid/source
+ */`;
+
+// 用 require("lx") 的老写法读取歌曲信息，并把请求到的音质写进播放地址。
+const LX_SCRIPT_REQUIRE = `${LX_HEADER}
+const { EVENT_NAMES, on, send } = require("lx")
+
+on(EVENT_NAMES.request, (data) => {
+  if (data.action !== "musicUrl" || data.source !== "wy") return Promise.reject(new Error("只支持 wy 的 musicUrl"))
+  const song = data.info.musicInfo
+  const url = "https://cdn.example/song.flac"
+    + "?name=" + encodeURIComponent(song.name)
+    + "&singer=" + encodeURIComponent(song.singer)
+    + "&songmid=" + song.songmid
+    + "&type=" + encodeURIComponent(data.info.type || "auto")
+  return Promise.resolve(url)
+})
+
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: "测试音源", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k", "flac"] } },
+})
+`;
+
+// 新写法：从 globalThis.lx 解构出 API。
+const LX_SCRIPT_GLOBAL = `${LX_HEADER}
+const { EVENT_NAMES, on, send } = globalThis.lx
+
+on(EVENT_NAMES.request, (data) => Promise.resolve(
+  "https://cdn.example/global.mp3?songmid=" + data.info.musicInfo.songmid + "&type=" + (data.info.type || "auto")))
+
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: "测试音源", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k"] } },
+})
+`;
+
+// 所有请求都失败的音源。
+const LX_SCRIPT_FAIL = `${LX_HEADER}
+const { EVENT_NAMES, on, send } = require("lx")
+
+on(EVENT_NAMES.request, () => Promise.reject(new Error("音源解析失败")))
+
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: "测试音源", type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k"] } },
+})
+`;
+
+// 走一遍 lx.request 与 utils：把歌曲信息做 md5 和 base64 后请求外部接口取地址。
+const LX_SCRIPT_REQUEST = `${LX_HEADER}
+const { EVENT_NAMES, on, request, send, utils } = require("lx")
+
+on(EVENT_NAMES.request, (data) => new Promise((resolve, reject) => {
+  const song = data.info.musicInfo
+  const token = utils.crypto.md5(song.name + song.songmid)
+  const payload = utils.buffer.from(JSON.stringify({ name: song.name, token: token }), "utf8").toString("base64")
+  request("https://api.example/play", {
+    method: "POST",
+    headers: { "X-Token": token },
+    body: JSON.stringify({ payload: payload, songmid: song.songmid }),
+    timeout: 5000,
+  }, (err, resp) => {
+    if (err) return reject(err)
+    if (resp.statusCode !== 200) return reject(new Error("接口返回 " + resp.body.code))
+    if (resp.raw.toString().indexOf("cdn.example") < 0) return reject(new Error("响应缺少播放地址"))
+    resolve(resp.body.data.url)
+  })
+}))
+
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: "测试音源", type: "music", actions: ["musicUrl"], qualitys: ["320k"] } },
+})
+`;
+
+// 只声明指定音质的音源，返回的地址带上脚本真正收到的 info.type。
+const lxQualityScript = (qualitys) => `${LX_HEADER}
+const { EVENT_NAMES, on, send } = require("lx")
+
+on(EVENT_NAMES.request, (data) => Promise.resolve(
+  "https://cdn.example/song.mp3?type=" + (data.info.type || "none")))
+
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: "测试音源", type: "music", actions: ["musicUrl"], qualitys: ${JSON.stringify(qualitys)} } },
+})
+`;
+
+const scriptResponse = (body, contentType = "application/javascript") => ({
+  ok: true, status: 200,
+  headers: { get: (name) => (name.toLowerCase() === "content-type" ? contentType : null) },
+  text: async () => body,
+});
+
+// 网易云的取流请求按需失败，其余宿主请求由上游的歌曲详情接口回答。
+function lxRouter({ audio = { id: 1, url: null, code: 404 }, songs = [song(1)], extra } = {}) {
+  const paths = [];
+  const handler = async (url, init, ...rest) => {
+    if (extra) {
+      const intercepted = await extra(url, init, paths, ...rest);
+      if (intercepted !== undefined) return intercepted;
+    }
+    assert.ok(url.startsWith("https://interfacepc.music.163.com/eapi/"), `意外请求：${url}`);
+    const { path } = decode(init.body);
+    paths.push(path);
+    if (path === "/api/song/enhance/player/url/v1") return response({ code: 200, data: [audio] });
+    assert.equal(path, "/api/v3/song/detail");
+    return response({
+      code: 200, songs, privileges: songs.map((item) => ({ id: item.id, st: 0, pl: 320000 })),
+    });
+  };
+  return { handler, paths };
+}
+
+test("LX: a working NetEase stream never asks an imported LX source", async () => {
+  const { handler, paths } = lxRouter({ audio: { id: 1, code: 200, url: "https://m1.music.126.net/song.mp3", type: "mp3", freeTrialInfo: null } });
+  const { plugin } = await setup(handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  const audio = await plugin.stream({ id: "1", quality: "high" });
+  assert.equal(audio.url, "https://m1.music.126.net/song.mp3");
+  assert.equal(audio.quality, "high");
+  // 只有一次网易云取流，没有为回退去查歌曲详情，也没有使用 LX 返回的地址。
+  assert.deepEqual(paths, ["/api/song/enhance/player/url/v1"]);
+});
+
+test("LX: an inline source takes over when NetEase refuses playback", async () => {
+  const songs = [{
+    id: 1, name: "夜曲", ar: [{ id: 5, name: "周杰伦" }],
+    al: { id: 6, name: "十一月的萧邦", picUrl: "https://p1.music.126.net/cover.jpg" }, dt: 225000,
+  }];
+  const { handler, paths } = lxRouter({ songs });
+  const { plugin, storage } = await setup(handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  const inlineRecord = storage.get("lxSourceState").items[0];
+  assert.equal(inlineRecord.id, "inline");
+  assert.equal(inlineRecord.origin, "inline");
+  assert.equal(inlineRecord.name, "测试音源");
+  assert.equal(inlineRecord.version, "1.2.3");
+  assert.deepEqual(inlineRecord.sources.wy.actions, ["musicUrl"]);
+  assert.deepEqual(inlineRecord.sources.wy.qualitys, ["128k", "320k", "flac"]);
+
+  const audio = await plugin.stream({ id: "1", quality: "lossless" });
+  const url = new URL(audio.url);
+  assert.equal(url.origin + url.pathname, "https://cdn.example/song.flac");
+  assert.equal(url.searchParams.get("name"), "夜曲");
+  assert.equal(url.searchParams.get("singer"), "周杰伦");
+  assert.equal(url.searchParams.get("songmid"), "1");
+  assert.equal(url.searchParams.get("type"), "flac");
+  assert.equal(audio.type, "flac");
+  assert.equal(audio.quality, "lossless");
+  assert.deepEqual(paths, ["/api/song/enhance/player/url/v1", "/api/v3/song/detail"]);
+});
+
+test("LX: a script imported from a URL link can serve the fallback", async () => {
+  let downloads = 0;
+  const scriptUrl = "https://example.invalid/lx-source.js";
+  const { plugin, storage } = await setup(lxRouter({
+    extra: (url) => {
+      if (url !== scriptUrl) return undefined;
+      downloads++;
+      return scriptResponse(LX_SCRIPT_REQUIRE);
+    },
+  }).handler);
+  await plugin.setSetting({ key: "lxSourceUrls", value: `\n ${scriptUrl} ,\n` });
+  assert.equal(downloads, 1);
+  const state = storage.get("lxSourceState");
+  assert.equal(state.version, 1);
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0].id, `url:${scriptUrl}`);
+  assert.equal(state.items[0].origin, "url");
+  assert.equal(state.items[0].url, scriptUrl);
+  assert.equal(state.items[0].script, LX_SCRIPT_REQUIRE);
+  assert.equal(state.items[0].importedAt > 0, true);
+  assert.deepEqual(state.errors, []);
+
+  // 保存同一链接不会重新下载，已有的音源记录保持不变。
+  await plugin.setSetting({ key: "lxSourceUrls", value: scriptUrl });
+  assert.equal(downloads, 1);
+  assert.equal(storage.get("lxSourceState").items[0].importedAt, state.items[0].importedAt);
+
+  const audio = await plugin.stream({ id: "1", quality: "high" });
+  assert.equal(new URL(audio.url).searchParams.get("type"), "320k");
+  assert.equal(audio.quality, "high");
+
+  // 不再列出的链接会被移除。
+  await plugin.setSetting({ key: "lxSourceUrls", value: "" });
+  assert.equal(storage.get("lxSourceState").items.length, 0);
+});
+
+test("LX: a failing source link is reported by URL and does not hide the good one", async () => {
+  const good = "https://example.invalid/good.js";
+  const bad = "https://example.invalid/missing.js";
+  const { plugin, storage } = await setup(lxRouter({
+    extra: (url) => {
+      if (url === good) return scriptResponse(LX_SCRIPT_REQUIRE);
+      if (url === bad) return { ok: false, status: 404, headers: { get: () => null } };
+      return undefined;
+    },
+  }).handler);
+  await assert.rejects(plugin.setSetting({ key: "lxSourceUrls", value: `${good}\n${bad}` }), (error) => {
+    assert.match(error.message, /LX 音源导入失败/);
+    assert.ok(error.message.includes(bad));
+    assert.ok(!error.message.includes(good));
+    return true;
+  });
+  const state = storage.get("lxSourceState");
+  assert.deepEqual(state.items.map((item) => item.url), [good]);
+  assert.equal(state.errors.length, 1);
+  assert.equal(state.errors[0].url, bad);
+  assert.match(state.errors[0].message, /404/);
+  assert.equal(state.errors[0].at > 0, true);
+  assert.equal((await plugin.stream({ id: "1" })).quality, "high");
+});
+
+test("LX: an HTML page is rejected instead of being executed as a script", async () => {
+  const { plugin, storage } = await setup(async () => scriptResponse("<!DOCTYPE html><html></html>", "text/html"));
+  await assert.rejects(plugin.setSetting({ key: "lxSourceUrls", value: "https://example.invalid/page.js" }), /网页/);
+  assert.equal(storage.get("lxSourceState").items.length, 0);
+});
+
+test("LX: when every source fails the message keeps both reasons and no unavailable code", async () => {
+  const { handler } = lxRouter();
+  const { plugin, storage } = await setup(handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_FAIL });
+  await assert.rejects(plugin.stream({ id: "1" }), (error) => {
+    assert.equal(error.code, undefined);
+    assert.match(error.message, /LX 回退失败/);
+    assert.match(error.message, /测试音源：/);
+    assert.match(error.message, /无完整播放权限/);
+    assert.match(error.message, /音源解析失败/);
+    assert.match(error.message, /播放队列和进度未改变/);
+    assert.match(error.message, /LX 音源/);
+    return true;
+  });
+  // 失败结果被记下来，LX 页面能看到这次回退。
+  const attempts = storage.get("lxSourceState").attempts;
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].ok, false);
+  assert.equal(attempts[0].trackId, "1");
+  assert.equal(attempts[0].failures[0].name, "测试音源");
+  assert.match(attempts[0].failures[0].reason, /音源解析失败/);
+});
+
+test("LX: the off switch keeps NetEase's own unavailable error", async () => {
+  const { handler, paths } = lxRouter();
+  const { plugin } = await setup(handler, undefined, { lxFallbackMode: "off" });
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  await assert.rejects(plugin.stream({ id: "1" }), { code: "unavailable" });
+  // 关闭回退后连歌曲详情都不会为 LX 再查一次。
+  assert.deepEqual(paths, ["/api/song/enhance/player/url/v1"]);
+});
+
+test("LX: importing an invalid script reports a clear error and stores nothing usable", async () => {
+  const { plugin, storage } = await setup(async () => response({ code: 200 }));
+  await assert.rejects(plugin.setSetting({ key: "lxSourceCode", value: "const = ;" }), /LX 音源脚本语法错误/);
+  assert.equal(storage.get("lxSourceState").items.length, 0);
+  assert.equal(storage.get("lxSourceState").errors.length, 1);
+  assert.match(storage.get("lxSourceState").errors[0].message, /语法错误/);
+
+  const noSources = "const lx = globalThis.lx; lx.send(lx.EVENT_NAMES.inited, { sources: {} });";
+  await assert.rejects(plugin.setSetting({ key: "lxSourceCode", value: noSources }), /没有声明任何音源/);
+
+  // 有效脚本导入成功后清掉之前的失败记录。
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  assert.equal(storage.get("lxSourceState").items.length, 1);
+  assert.deepEqual(storage.get("lxSourceState").errors, []);
+
+  // 清空设置即移除内联音源。
+  await plugin.setSetting({ key: "lxSourceCode", value: "" });
+  assert.equal(storage.get("lxSourceState").items.length, 0);
+});
+
+test("LX: fallback quality follows the playback quality, the setting and the declared qualities", async () => {
+  const cases = [
+    { quality: "standard", setting: "", declared: ["128k", "320k", "flac"], type: "128k", label: "standard" },
+    { quality: "lossless", setting: "", declared: ["128k", "320k", "flac"], type: "flac", label: "lossless" },
+    // 音源没有声明 flac 时，无损回退改用它能提供的最高音质。
+    { quality: "lossless", setting: "", declared: ["128k", "320k"], type: "320k", label: "high" },
+    { quality: "high", setting: "lossless", declared: ["128k", "320k", "flac"], type: "flac", label: "lossless" },
+    { quality: "high", setting: "standard", declared: ["128k", "320k", "flac"], type: "128k", label: "standard" },
+  ];
+  for (const item of cases) {
+    const { handler } = lxRouter();
+    const { plugin } = await setup(handler, undefined, { lxQuality: item.setting });
+    await plugin.setSetting({ key: "lxSourceCode", value: lxQualityScript(item.declared) });
+    const audio = await plugin.stream({ id: "1", quality: item.quality });
+    const label = `${item.quality}/${item.setting || "跟随"}/${item.declared.join("+")}`;
+    assert.equal(new URL(audio.url).searchParams.get("type"), item.type, label);
+    assert.equal(audio.quality, item.label, label);
+    assert.equal(audio.type, "mp3", label);
+  }
+});
+
+test("LX: ordinary transport failures never fall back to an LX source", async () => {
+  let calls = 0;
+  const { plugin } = await setup(async () => { calls++; throw new Error("synthetic transport failure"); });
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  await assert.rejects(plugin.stream({ id: "1" }), /网络/);
+  assert.equal(calls, 1);
+});
+
+test("LX: a script destructuring globalThis.lx works as well as require('lx')", async () => {
+  const { handler } = lxRouter();
+  const { plugin } = await setup(handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_GLOBAL });
+  const audio = await plugin.stream({ id: "1", quality: "high" });
+  const url = new URL(audio.url);
+  assert.equal(url.origin + url.pathname, "https://cdn.example/global.mp3");
+  assert.equal(url.searchParams.get("songmid"), "1");
+  assert.equal(url.searchParams.get("type"), "320k");
+});
+
+test("LX: the home page and the LX page list imported sources and import errors", async () => {
+  const { plugin } = await setup(async () => response({ code: 200, result: [] }));
+  const before = await plugin.home();
+  assert.equal(before.sections.some((section) => section.title === "LX 音源"), false);
+
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  const after = await plugin.home();
+  const section = after.sections.find((item) => item.title === "LX 音源");
+  assert.equal(section.links.length, 1);
+  assert.equal(section.links[0].title, "已导入 1 个音源");
+  assert.equal(section.links[0].subtitle, "测试音源");
+  assert.equal(section.links[0].page, "lx");
+
+  const page = await plugin.browse({ page: "lx" });
+  assert.equal(page.title, "LX 音源");
+  assert.match(page.description, /自动回退/);
+  assert.equal(page.sections.length, 1);
+  assert.equal(page.sections[0].title, "已导入音源（1 个）");
+  const sourceCard = page.sections[0].links[0];
+  assert.equal(sourceCard.title, "测试音源 · v1.2.3");
+  assert.match(sourceCard.subtitle, /Fixture/);
+  assert.equal(sourceCard.page, "lx:source:0");
+  const sourcePage = await plugin.browse({ page: sourceCard.page });
+  assert.equal(sourcePage.title, "测试音源 · v1.2.3");
+  assert.match(sourcePage.description, /名称：测试音源/);
+  assert.match(sourcePage.description, /作者：Fixture/);
+  assert.match(sourcePage.description, /wy（测试音源）：动作 musicUrl；音质 128k、320k、flac/);
+
+  // 只粘贴了脚本、尚未成功导入时，首页仍给出入口。
+  const { plugin: pending } = await setup(async () => response({ code: 200, result: [] }), undefined, { lxSourceCode: "script" });
+  const home = await pending.home();
+  const pendingSection = home.sections.find((item) => item.title === "LX 音源");
+  assert.equal(pendingSection.links[0].title, "尚未导入音源");
+  const emptyPage = await pending.browse({ page: "lx" });
+  assert.equal(emptyPage.sections[0].title, "尚未导入音源");
+  assert.match(emptyPage.description, /设置 → 插件 → 网易云音乐/);
+});
+
+test("LX: a lazily configured source link is synced on the first refused playback", async () => {
+  const scriptUrl = "https://example.invalid/lazy.js";
+  let downloads = 0;
+  const { plugin, storage } = await setup(lxRouter({
+    extra: (url) => {
+      if (url !== scriptUrl) return undefined;
+      downloads++;
+      return scriptResponse(LX_SCRIPT_REQUIRE);
+    },
+  }).handler, undefined, { lxSourceUrls: scriptUrl });
+  assert.equal(storage.has("lxSourceState"), false);
+  const audio = await plugin.stream({ id: "1", quality: "high" });
+  assert.equal(downloads, 1);
+  assert.equal(storage.get("lxSourceState").items[0].id, `url:${scriptUrl}`);
+  assert.equal(audio.url.startsWith("https://cdn.example/song.flac"), true);
+});
+
+test("LX: lx.request, buffer and md5 in the sandbox support a normal source script", async () => {
+  const seen = [];
+  const jsonResponse = (body, status = 200) => ({
+    ok: status >= 200 && status < 300, status, statusText: "OK",
+    headers: { get: (name) => (name.toLowerCase() === "content-type" ? "application/json" : null) },
+    text: async () => JSON.stringify(body),
+  });
+  const { plugin } = await setup(lxRouter({
+    extra: (url, init) => {
+      if (url !== "https://api.example/play") return undefined;
+      seen.push({ method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+      return jsonResponse({ code: 200, data: { url: "https://cdn.example/api.flac" } });
+    },
+  }).handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUEST });
+  const audio = await plugin.stream({ id: "1", quality: "high" });
+  assert.equal(audio.url, "https://cdn.example/api.flac");
+  assert.equal(audio.type, "flac");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].method, "POST");
+  const expected = createHash("md5").update("Song 1" + "1").digest("hex");
+  assert.equal(seen[0].headers["X-Token"], expected);
+  const payload = JSON.parse(Buffer.from(seen[0].body.payload, "base64").toString("utf8"));
+  assert.deepEqual(payload, { name: "Song 1", token: expected });
+  // musicInfo.songmid 与 LX 协议一致，是数字。
+  assert.equal(seen[0].body.songmid, 1);
+  assert.equal(seen[0].headers["Content-Type"], "application/json");
+});
+
+test("LX: a script whose request fails reports the failure and never leaks the source URL", async () => {
+  const { plugin } = await setup(lxRouter({
+    extra: (url) => {
+      if (url !== "https://api.example/play") return undefined;
+      throw new Error("synthetic transport failure");
+    },
+  }).handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUEST });
+  await assert.rejects(plugin.stream({ id: "1" }), (error) => {
+    assert.match(error.message, /LX 回退失败/);
+    assert.match(error.message, /网络请求失败/);
+    assert.ok(!error.message.includes("api.example"));
+    return true;
+  });
+});
+
+test("LX: unknown pages and imported record ids never break the LX page", async () => {
+  const { plugin, storage } = await setup(async () => response({ code: 200, result: [] }));
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  const imported = storage.get("lxSourceState").items[0];
+  storage.set("lxSourceState", {
+    version: 1,
+    items: [
+      { id: "weird-id", origin: "inline", url: "", name: "无来源信息的音源", script: "", sources: {}, importedAt: 0 },
+      imported,
+    ],
+    errors: [{ url: "https://example.invalid/bad.js", at: 1, message: "下载失败（HTTP 500）" }],
+  });
+  const page = await plugin.browse({ page: "lx" });
+  assert.equal(page.sections[0].title, "已导入音源（2 个）");
+  assert.equal(page.sections[0].links[0].title, "无来源信息的音源");
+  assert.equal(page.sections[0].links[1].title, "测试音源 · v1.2.3");
+  assert.equal(page.sections[1].title, "导入失败（1 个）");
+  assert.match(page.sections[1].links[0].subtitle, /下载失败（HTTP 500）/);
+  const errorPage = await plugin.browse({ page: page.sections[1].links[0].page });
+  assert.equal(errorPage.title, "导入失败");
+  assert.match(errorPage.description, /https:\/\/example\.invalid\/bad\.js/);
+  assert.match(errorPage.description, /下载失败（HTTP 500）/);
+  await assert.rejects(plugin.browse({ page: "lx:missing" }), { code: "unsupported" });
+  await assert.rejects(plugin.browse({ page: "lx:attempt:abc" }), { code: "unsupported" });
+});
+
+test("LX: the plugin declares its own id and an LX sidebar page that the host can open", async () => {
+  const manifest = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
+  // 不能用官方插件的 id，否则安装时会互相覆盖。
+  assert.equal(manifest.id, "netease-lx");
+  const nav = manifest.navigation.find((item) => item.page === "lx");
+  assert.ok(nav, "navigation should include the LX page");
+  assert.equal(nav.title, "LX 音源");
+  assert.equal(manifest.permissions.network.includes("*"), true);
+  // 设置项与页面说明不直白提 VIP。
+  assert.ok(!JSON.stringify(manifest).includes("VIP"));
+});
+
+test("LX: VIP songs stay clickable once a fallback source is configured", async () => {
+  // 网易云把这首歌标为无播放权限（pl: 0），取流也返回无地址。
+  const restrictedSong = { ...song(1), name: "夜曲" };
+  const handler = async (url, init) => {
+    if (url.startsWith("https://music.163.com/api/cloudsearch/pc")) {
+      return response({ code: 200, result: { songs: [restrictedSong], songCount: 1 } });
+    }
+    assert.ok(url.startsWith("https://interfacepc.music.163.com/eapi/"), `意外请求：${url}`);
+    const { path } = decode(init.body);
+    if (path === "/api/v3/song/detail") {
+      return response({ code: 200, songs: [restrictedSong], privileges: [{ id: 1, st: 0, pl: 0 }] });
+    }
+    assert.equal(path, "/api/song/enhance/player/url/v1");
+    return response({ code: 200, data: [{ id: 1, url: null, code: 404 }] });
+  };
+
+  // 没有 LX 音源时保持原样：受限歌曲标灰、不可点。
+  const { plugin } = await setup(handler);
+  assert.equal((await plugin.search({ query: "夜曲" })).tracks[0].unavailable, true);
+
+  // 导入 LX 音源后，同一首歌不再标灰，点击能走到回退并成功播放。
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  const track = (await plugin.search({ query: "夜曲" })).tracks[0];
+  assert.equal(track.unavailable, false);
+  const audio = await plugin.stream({ id: track.id, quality: "high" });
+  assert.equal(new URL(audio.url).searchParams.get("name"), "夜曲");
+
+  // 关闭回退后恢复标灰，不会假装能播。
+  const { plugin: off } = await setup(handler, undefined, { lxFallbackMode: "off" });
+  await off.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  assert.equal((await off.search({ query: "夜曲" })).tracks[0].unavailable, true);
+});
+
+test("LX: fallback results are recorded and visible on the home page and LX pages", async () => {
+  const { handler } = lxRouter();
+  const { plugin, storage } = await setup(handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_REQUIRE });
+  await plugin.stream({ id: "1", quality: "high" });
+
+  const attempts = storage.get("lxSourceState").attempts;
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].ok, true);
+  assert.equal(attempts[0].trackId, "1");
+  assert.equal(attempts[0].usedSource, "测试音源");
+  assert.equal(attempts[0].usedQuality, "320k");
+  assert.match(attempts[0].nativeReason, /无完整播放权限/);
+
+  const home = await plugin.home();
+  const section = home.sections.find((item) => item.title === "LX 音源");
+  assert.equal(section.links.length, 2);
+  assert.equal(section.links[1].title, "上次回退成功：Song 1");
+  assert.equal(section.links[1].page, "lx:attempt:0");
+  assert.match(section.links[1].subtitle, /测试音源/);
+
+  const page = await plugin.browse({ page: "lx" });
+  const history = page.sections.find((item) => /^最近回退/.test(item.title));
+  assert.equal(history.links.length, 1);
+  assert.match(history.links[0].title, /^成功 · Song 1/);
+  assert.equal(history.links[0].page, "lx:attempt:0");
+
+  const detail = await plugin.browse({ page: history.links[0].page });
+  assert.equal(detail.title, "回退详情");
+  assert.match(detail.description, /结果：成功，由 测试音源 提供（320k）/);
+  assert.match(detail.description, /网易云：/);
+  assert.deepEqual(detail.sections, []);
+
+  // 换成一个必然失败的音源，最新一条记录变成失败，首页和详情同步更新。
+  await plugin.setSetting({ key: "lxSourceCode", value: LX_SCRIPT_FAIL });
+  await assert.rejects(plugin.stream({ id: "1" }));
+  const after = (await plugin.home()).sections.find((item) => item.title === "LX 音源");
+  assert.equal(after.links[1].title, "上次回退失败：Song 1");
+  assert.match(after.links[1].subtitle, /测试音源：.*音源解析失败/);
+  const failed = await plugin.browse({ page: "lx:attempt:0" });
+  assert.match(failed.description, /结果：失败/);
+  assert.match(failed.description, /测试音源：.*音源解析失败/);
+
+  // 失效的记录编号给出空页面而不是报错。
+  const gone = await plugin.browse({ page: "lx:attempt:99" });
+  assert.equal(gone.title, "回退详情");
+  assert.equal(gone.description, undefined);
+  assert.deepEqual(gone.sections, []);
+});
+
+test("LX: a script that logs with console.group and friends still works", async () => {
+  const script = `${LX_HEADER}
+const { EVENT_NAMES, on, send } = require("lx")
+on(EVENT_NAMES.request, (data) => {
+  console.group("fetching")
+  console.log("song", data.info.musicInfo.name)
+  console.table([data.info.type])
+  console.time("t"); console.timeEnd("t"); console.count("x")
+  console.groupEnd()
+  return Promise.resolve("https://cdn.example/grouped.mp3")
+})
+send(EVENT_NAMES.inited, {
+  sources: { wy: { name: "测试音源", type: "music", actions: ["musicUrl"], qualitys: ["128k"] } },
+})
+`;
+  const { handler } = lxRouter();
+  const { plugin } = await setup(handler);
+  await plugin.setSetting({ key: "lxSourceCode", value: script });
+  const audio = await plugin.stream({ id: "1", quality: "high" });
+  assert.equal(audio.url, "https://cdn.example/grouped.mp3");
+});
+
+test("LX: scripts up to 2MB are accepted and larger ones are refused", async () => {
+  const { plugin } = await setup(async () => response({ code: 200 }));
+  // 现有音源里 fish 的脚本约 600KB，之前 512KB 的上限会把它挡住。
+  const padding = "// " + "x".repeat(600 * 1024) + "\n";
+  await plugin.setSetting({ key: "lxSourceCode", value: padding + LX_SCRIPT_REQUIRE });
+  assert.equal(JSON.parse(JSON.stringify(await plugin.home())).sections.some((s) => s.title === "LX 音源"), true);
+  await assert.rejects(plugin.setSetting({ key: "lxSourceCode", value: padding + padding + padding + padding + LX_SCRIPT_REQUIRE }), /脚本文件过大/);
+});
+
+test("LX: configured links are imported when the LX page or home opens, without setSetting", async () => {
+  // 宿主保存设置时插件不一定收到 setSetting（应用刚启动、插件还没跑起来），
+  // 此时只设置了 lxSourceUrls、存储里没有任何音源记录。
+  const scriptUrl = "https://example.invalid/auto.js";
+  let downloads = 0;
+  const { plugin, storage } = await setup(lxRouter({
+    extra: (url) => {
+      if (url !== scriptUrl) return undefined;
+      downloads++;
+      return scriptResponse(LX_SCRIPT_REQUIRE);
+    },
+  }).handler, undefined, { lxSourceUrls: scriptUrl });
+  const page = await plugin.browse({ page: "lx" });
+  assert.equal(downloads, 1);
+  assert.equal(storage.get("lxSourceState").items.length, 1);
+  assert.equal(page.sections[0].title, "已导入音源（1 个）");
+  assert.equal(page.sections[0].links[0].title, "测试音源 · v1.2.3");
+
+  // 再次打开不会重复下载。
+  await plugin.browse({ page: "lx" });
+  await plugin.home();
+  assert.equal(downloads, 1);
+});
+
+test("LX: home imports pending links and a broken link is recorded once without breaking the page", async () => {
+  const bad = "https://example.invalid/broken.js";
+  let fetches = 0;
+  const { plugin, storage } = await setup(lxRouter({
+    extra: (url) => {
+      if (url !== bad) return undefined;
+      fetches++;
+      return { ok: false, status: 404, headers: { get: () => null } };
+    },
+  }).handler, undefined, { lxSourceUrls: bad });
+  const first = await plugin.home();
+  assert.equal(fetches, 1);
+  const section = first.sections.find((item) => item.title === "LX 音源");
+  assert.ok(section, "home should still show the LX section");
+  assert.equal(section.links[0].title, "尚未导入音源");
+  assert.match(section.links[0].subtitle, /1 个音源导入失败/);
+  assert.equal(storage.get("lxSourceState").errors.length, 1);
+  assert.match(storage.get("lxSourceState").errors[0].message, /404/);
+
+  // 失败链接一分钟内不会因为再次打开首页而反复下载。
+  await plugin.home();
+  await plugin.browse({ page: "lx" });
+  assert.equal(fetches, 1);
+  const page = await plugin.browse({ page: "lx" });
+  assert.equal(page.sections.find((item) => item.title === "导入失败（1 个）").links.length, 1);
 });

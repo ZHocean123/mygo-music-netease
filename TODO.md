@@ -1,6 +1,52 @@
 # TODO
 
-## 当前任务：取流完成时的会话检查
+## 已完成：插件 id 改为 netease-lx，补充 LX 音源说明（v0.3.0）
+
+- 时间：2026-12-26；Alma 直接修改。
+- 改动：`plugin.json` 的 id 从 `netease` 改为 `netease-lx`（避免与官方 `netease` 插件同 id 互相覆盖），版本 0.3.0；README 新增「LX 音源」说明，并把「VIP/版权限制」一类直白表述改成「部分歌曲拿不到可用播放地址」；LX 页面说明、设置项帮助文案、代码注释同步去掉 VIP 字样。
+- 本机迁移：旧 `plugins/netease` 移到 `plugins-backup/v0.2.4-to-netease-lx-20261226-1608/plugin-netease`，新装 `plugins/netease-lx`；`plugin-data/netease` 复制到 `plugin-data/netease-lx`（登录态、4 个音源、12 条回退记录保留）；宿主 `settings.json` 的 `source` 与 `session.json` 里队列曲目的 `source`（26 首）改成 `netease-lx`。重启后 `list_sources` 显示 `netease-lx`、已登录、4 个音源与 12 条记录都在。
+- 验证：`node --test index.test.mjs` 70 项通过（清单测试改为断言 id 为 `netease-lx` 且不出现 VIP 字样）。
+
+## 已完成：设置里的链接没被导入的修复（v0.2.4）
+
+- 时间：2026-12-26；Alma 直接修改。
+- 问题：用户在设置里已经看到 4 个 LX 音源链接，但 LX 音源页面显示「尚未导入音源」。原因：宿主保存设置时只有在插件运行时才调用导出的 setSetting；应用刚重启、插件还没被调用过时只写了 settings.json，插件原来只在首次回退时才懒同步。
+- 修复：新增 `lxEnsureSynced()`，设置里有尚未导入的链接时补做一次导入（12 秒预算，同一组链接 60 秒内只重试一次），在 `home()`、`browse({page:"lx"})` 和 `lxTryFallback()` 三处调用；`lxSyncUrls` 增加预算参数。保存设置（setSetting）仍走原来的立即同步。
+- 验证：`node --test index.test.mjs` 70 项通过（新增 2 项：未收到 setSetting 时打开 LX 页/首页会自动导入；坏链接只尝试一次并记录错误、首页不报错）。
+
+## 已完成：LX 音源可用性排查与沙箱兼容（v0.2.3）
+
+- 时间：2026-12-26；Alma 直接修改。
+- 背景：用户问「找一个可用的音源，我找到的都不可用吗」。用真实网络把 pdone/lx-music-source 全部 18 个脚本逐个导入、对 VIP 歌曲取流并实测返回地址能否下载音频。
+- 结果：fish、hyw、xinghai、doubao 4 个对 5 首 VIP 歌曲（不染/唯一/一江水/旧事/童话镇Plus Live）全部成功（HTTP 206 音频，NetEase CDN 或酷我 CDN）；changqing/jiexiang/qdy 返回的地址是 522/404/HTML，huanyin 域名不可达，qingliang 多后端 403/500，feichangdao/suyin/xinglan/helloworld 超时或后端全挂，huibq/yuningxi 自身接口失败，grass 不支持 wy。
+- 修复：`lxScriptConsole()` 增加 console.group/groupCollapsed/groupEnd/table/dir/trace/assert/count/time 等方法（Huibq 脚本因 console.group 缺失直接抛错）；脚本大小上限 512KB→2MB（fish 脚本约 600KB，之前 URL 导入被挡），内联导入也套用同一上限。
+- 用户设置：应用内 lxSourceUrls 从 jiexiang 换成 fish、hyw、xinghai、doubao 四个 jsDelivr 链接（raw.githubusercontent.com 在本机常 503）；清掉旧 url 记录让插件在首次回退时懒同步导入；备份在 `MyGo Music/plugins-backup/plugin-data-netease-20261226-1500/`。
+- 验证：`node --test index.test.mjs` 68 项通过；用真实数据副本跑通懒同步 + 回退（返 回 m801.music.126.net 320k mp3，HTTP 206）。
+
+## 已完成：LX 音源独立侧栏页面（v0.2.2）
+
+- 时间：2026-12-26；Alma 直接修改。
+- 问题：用户找不到回退记录页面。原因：入口只是「发现音乐」首页最底部的一张卡片（推荐歌单下面），且宿主在 browse 页面不渲染 `Section.subtitle`，原页面每个 section 只剩一行标题，看起来几乎空白。
+- 修复：`plugin.json` 的 `navigation` 增加 `{title:"LX 音源", page:"lx", icon:"star"}`，侧栏直接出现「LX 音源」页；`lxPage()` 改为全部用宿主会渲染的元素：页面 `description`（使用说明）+ `Links` 卡片（已导入音源、导入失败、最近回退，各自带标题与副标题）；新增 `lx:source:<n>`、`lx:error:<n>` 详情页，`lx:attempt:<n>` 改为 `description` 多行文本（失败原因按「；」拆行，避免截断）。首页 LX 卡片保留。
+- 验证：`node --test index.test.mjs` 66 项通过（更新 3 项 LX 页面断言，新增 nav 声明测试）。真实数据核对：14:14 用户在应用内的回退已写入 attempts（演员 成功/320k；特别的人、玻璃、我好想你 失败），导入的 qingliang 音源生效。
+
+## 已完成：LX 回退可见性与 VIP 歌曲可播放（v0.2.1）
+
+- 时间：2026-12-26；Alma 直接修改。
+- 问题：真实使用中 VIP 歌曲灰色不可点（宿主对 `unavailable` 歌曲不调用 `stream`，所以既播不了也没有任何错误）；回退过程与失败原因不可见；回退超时 10 秒短于脚本内部多源竞速。
+- 修复：`toTrack` 在启用 LX 回退（回退开关开着且已配置链接/脚本或已导入音源）时不再把受限歌曲标为 `unavailable`，关闭回退或未配置时保持原样；`lxSourceState` 新增 `attempts`（最近 12 次回退：时间、歌曲、请求音质、成功与否、使用音源、网易云原因、各音源失败原因），`lxRememberAttempt` 在成功/全失败时写入；`home()` 的 LX 入口增加「上次回退成功/失败」，`browse({page:"lx"})` 增加「最近回退」列表，新增 `browse({page:"lx:attempt:<n>"})` 详情页；失败提示改为 `LX 回退失败：<音源与原因>。网易云：<原因>。…详情见「发现音乐 → LX 音源」`；单次音源尝试超时 10s→20s、总回退预算 18s→25s（宿主 stream 调用上限 30s）；版本号显示避免 `vv5`。
+- 验证：`node --test index.test.mjs` 65 项通过（新增 VIP 歌曲可点/关闭回退恢复标灰、回退记录与首页/LX 页/详情页展示 2 项，更新 2 项失败消息断言）；用真实网络 + 用户登录态实测：普通歌曲原生取流正常，VIP 歌曲 `不染`(536099160) 搜索返回 `unavailable:false`，回退记录写入并在 LX 页/首页/详情页正确显示。已导入的「非常刀」脚本本身失效（CHKSZ/长青/念心接口 404、星海 503、溯音163 返回结构变为 `data.items[0].url`），需更换可用音源。
+
+## 已完成：LX 音源导入与网易云播放回退（v0.2.0）
+
+- 时间：2026-12-26；Developer（Alma 委派）。
+- 需求：在插件设置里导入 LX Music 自定义音源（在线链接或脚本全文），网易云因 VIP/版权限制无法播放时自动回退；回退全失败要给出明确提示且不改变播放队列与进度。
+- 实现：`index.js` 新增 LX 协议 v2 的本地沙箱（`on/send/request`、`EVENT_NAMES`、`currentScriptInfo`、`utils.buffer/crypto`），支持 `require('lx')` 与 `globalThis.lx` 两种写法；`setSetting({key,value})` 处理 `lxSourceUrls/lxSourceCode/lxFallbackMode/lxQuality`；`host.storage` 键 `lxSourceState` 保存音源记录与导入错误；`loadStream` 拆成 `nativeStream` + 可选的 `lxTryFallback`（只在 `code:"unavailable"` 或 460/-460 时触发，全失败抛不带 `code` 的普通 Error）；`home()` 与 `browse({page:"lx"})` 增加 LX 入口与详情页。日志只记录音源名/版本/失败原因，不写脚本地址与完整播放地址。
+- 清单：`plugin.json` 增加 4 项设置、`permissions.network` 增加 `*`，`plugin.json` 与 `package.json` 版本升到 0.2.0；README 增加「LX 音源回退」章节（用法、协议支持、通配网络权限、无内置音源、安全提示）。
+- 验证：`node --check index.js` 通过；`node --test index.test.mjs` 63 项全部通过（原有 47 项语义未变，`setup()` 只新增可选 settings 参数；新增 16 项覆盖正常路径、内联/链接导入、全失败、关闭回退、无效脚本、音质映射、普通网络错误、`globalThis.lx`、`lx.request/utils`、首页与 LX 页）。
+- 限制：未在真实 MyGo Music 0.1.27 上跑过真实音源脚本，也未验证真实宿主播放器对新 `headers` 的取值；插件不内置任何音源脚本，`aesEncrypt` 仅支持 AES-ECB，zlib/RSA 明确报错。旧任务条目保留在下方。
+
+## 已完成：取流完成时的会话检查
 
 - 更新时间：2026-11-15 10:03 UTC；Codex（ChatGPT 委派 / Mac mini）。
 - 结果：隔离修复index.js中响应已完成、外层调用尚未恢复时退出登录仍返回旧音源的竞态；所有共享请求等待者返回前检查epoch。index.test.mjs增加完成时退出和共享失败清理回归，14项相关检查通过；真实moejs合成回归原版失败、修复版通过。没有真实网络或账号操作，不涉及UA/风控，不声称修复460。
